@@ -134,12 +134,22 @@ class ReportJobState
 
     public function isDone(): bool
     {
-        return $this->status === self::STATUS_DONE;
+        return self::STATUS_DONE === $this->status;
     }
 
     public function isFailed(): bool
     {
-        return $this->status === self::STATUS_FAILED;
+        return self::STATUS_FAILED === $this->status;
+    }
+
+    /**
+     * Return the extension used for the generated file, without a leading dot.
+     *
+     * Unknown formats retain the XLSX fallback used by the runner.
+     */
+    public function getOutputExtension(): string
+    {
+        return 'csv' === $this->format ? 'csv' : 'xlsx';
     }
 
     public function progressPercent(): ?int
