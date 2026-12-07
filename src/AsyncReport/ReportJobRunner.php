@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 namespace ByTIC\ReportGenerator\AsyncReport;
 
+use ByTIC\ReportGenerator\AsyncReport\Storage\FileSystemPartialResultStore;
+use ByTIC\ReportGenerator\AsyncReport\Storage\IterablePartialResultStoreInterface;
 use ByTIC\ReportGenerator\AsyncReport\Storage\PartialResultStoreInterface;
 use ByTIC\ReportGenerator\Report\AbstractReport;
 use ByTIC\ReportGenerator\Report\DataProvider\ChunkedDataProviderInterface;
 use ByTIC\ReportGenerator\Report\ReportInterface;
+use ByTIC\ReportGenerator\Report\Writer\Spreadsheets\AbstractSpreadsheet;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\ResponseHeaderBag;
-use Throwable;
 
 /**
  * Processes one chunk of a chunked report job.
@@ -45,6 +47,8 @@ class ReportJobRunner
 {
     public function __construct(
         private readonly PartialResultStoreInterface $store,
+        private readonly string $finalizationMemoryLimit = '512M',
+        private readonly int $finalizationTimeLimit = 120,
     ) {
     }
 
@@ -62,11 +66,34 @@ class ReportJobRunner
 
         $this->store->initJob($state->jobId);
 
+        $memoryLimit = null;
+        $timeLimit = null;
         try {
-            $state = $this->processChunk($state);
-        } catch (Throwable $e) {
+            $state = $this->processChunk($state, $memoryLimit, $timeLimit);
+        } catch (\Throwable $e) {
             $state->status = ReportJobState::STATUS_FAILED;
             $state->errorMessage = $e->getMessage();
+            unset($e);
+        } finally {
+            $restoreErrors = [];
+            if (null !== $memoryLimit) {
+                gc_collect_cycles();
+                gc_mem_caches();
+                if (false === ini_set('memory_limit', $memoryLimit)) {
+                    $restoreErrors[] = 'Cannot restore the PHP memory limit.';
+                }
+            }
+            if (null !== $timeLimit) {
+                if (false === ini_set('max_execution_time', $timeLimit)) {
+                    $restoreErrors[] = 'Cannot restore the PHP execution time limit.';
+                }
+            }
+            if ([] !== $restoreErrors) {
+                if (null !== $state->outputPath && is_file($state->outputPath) && !unlink($state->outputPath)) {
+                    $restoreErrors[] = "Cannot remove output file: {$state->outputPath}";
+                }
+                throw new \RuntimeException(implode(' ', $restoreErrors));
+            }
         }
 
         return $state;
@@ -75,11 +102,11 @@ class ReportJobRunner
     /**
      * Build a download {@see BinaryFileResponse} for a completed job.
      *
-     * @throws \RuntimeException if the output file does not exist.
+     * @throws \RuntimeException if the output file does not exist
      */
     public function createDownloadResponse(ReportJobState $state): BinaryFileResponse
     {
-        if (!$state->isDone() || $state->outputPath === null) {
+        if (!$state->isDone() || null === $state->outputPath) {
             throw new \RuntimeException('Report is not done yet.');
         }
         if (!file_exists($state->outputPath)) {
@@ -99,7 +126,7 @@ class ReportJobRunner
     // Private
     // -------------------------------------------------------------------------
 
-    private function processChunk(ReportJobState $state): ReportJobState
+    private function processChunk(ReportJobState $state, ?string &$memoryLimit, ?string &$timeLimit): ReportJobState
     {
         $reportClass = $state->reportClass;
 
@@ -112,7 +139,7 @@ class ReportJobRunner
         $provider = $report->getDataProvider();
 
         // ── Set total on the very first chunk ──────────────────────────────
-        if ($state->processedRows === 0 && $state->totalRows === -1) {
+        if (0 === $state->processedRows && -1 === $state->totalRows) {
             if ($provider instanceof ChunkedDataProviderInterface) {
                 $state->totalRows = $provider->getTotalCount();
             }
@@ -133,20 +160,23 @@ class ReportJobRunner
         $this->store->appendChunk($state->jobId, $chunkIndex, $rows);
 
         // ── Advance cursor ─────────────────────────────────────────────────
-        $state->processedRows += count($rows);
+        $state->processedRows += \count($rows);
+        $rowCount = \count($rows);
+        unset($rows);
 
         // ── Determine if we are done ───────────────────────────────────────
         $isDone = false;
         if ($isChunkedProvider) {
-            $isDone = $state->totalRows !== -1
+            $isDone = -1 !== $state->totalRows
                 ? $state->processedRows >= $state->totalRows
-                : count($rows) < $state->chunkSize;
+                : $rowCount < $state->chunkSize;
         } else {
             // Non-chunked: all data was returned in one shot
             $isDone = true;
         }
 
         if ($isDone) {
+            $this->raiseFinalizationLimits($memoryLimit, $timeLimit);
             $state = $this->finalizeJob($state, $report);
         }
 
@@ -158,27 +188,41 @@ class ReportJobRunner
      */
     private function finalizeJob(ReportJobState $state, AbstractReport $report): ReportJobState
     {
-        $allRows = $this->store->getAllRows($state->jobId);
-
-        // Re-use the report's own writer pipeline; pre-load the accumulated
-        // rows so that the writer does not call getData() / DataProvider again.
-        $report->preloadData($allRows);
+        // Preserve custom preloadData() implementations, which accept only arrays.
+        $preloadMethod = new \ReflectionMethod($report, 'preloadData');
+        $canIterate = $this->store instanceof IterablePartialResultStoreInterface;
+        if ($this->store instanceof FileSystemPartialResultStore) {
+            $allRowsMethod = new \ReflectionMethod($this->store, 'getAllRows');
+            $iterateMethod = new \ReflectionMethod($this->store, 'iterateRows');
+            if (FileSystemPartialResultStore::class !== $allRowsMethod->getDeclaringClass()->getName()
+                && FileSystemPartialResultStore::class === $iterateMethod->getDeclaringClass()->getName()) {
+                $canIterate = false;
+            }
+        }
+        if ($this->store instanceof IterablePartialResultStoreInterface
+            && $canIterate && AbstractReport::class === $preloadMethod->getDeclaringClass()->getName()) {
+            $report->preloadIterableData($this->store->iterateRows($state->jobId));
+        } else {
+            $report->preloadData($this->store->getAllRows($state->jobId));
+        }
         $writer = $report->getWriter($state->format);
         $outputPath = $this->buildOutputPath($state);
         try {
             $writer->save($outputPath);
-        } catch (Throwable $e) {
+        } catch (\Throwable $e) {
             if (is_file($outputPath) && !unlink($outputPath)) {
                 throw new \RuntimeException("Cannot remove failed output file: {$outputPath}", 0, $e);
             }
             throw $e;
+        } finally {
+            if ($writer instanceof AbstractSpreadsheet) {
+                $writer->releaseReportJobResources();
+            }
         }
 
         $state->outputPath = $outputPath;
-        $extension = $state->format === 'csv' ? 'csv' : 'xlsx';
-        $state->outputFilename = $report->getDefinition()->getFileName() . '.' . $extension;
-        $state->processedRows = count($allRows);
-        if ($state->totalRows === -1) {
+        $state->outputFilename = $report->getDefinition()->getFileName() . '.' . $state->getOutputExtension();
+        if (-1 === $state->totalRows) {
             $state->totalRows = $state->processedRows;
         }
         $state->status = ReportJobState::STATUS_DONE;
@@ -186,17 +230,68 @@ class ReportJobRunner
         return $state;
     }
 
+    private function raiseFinalizationLimits(?string &$restoreMemoryLimit, ?string &$restoreTimeLimit): void
+    {
+        $memoryLimit = \ini_get('memory_limit');
+        if (false === $memoryLimit) {
+            throw new \RuntimeException('Cannot read the PHP memory limit.');
+        }
+        $currentMemory = $this->memoryLimitInBytes($memoryLimit);
+        $requestedMemory = $this->memoryLimitInBytes($this->finalizationMemoryLimit);
+        if ($requestedMemory < 0) {
+            throw new \InvalidArgumentException('The finalization memory limit must be finite.');
+        }
+        if ($currentMemory >= 0 && $currentMemory < $requestedMemory) {
+            if (false === ini_set('memory_limit', $this->finalizationMemoryLimit)) {
+                throw new \RuntimeException('Cannot increase the PHP memory limit for report finalization.');
+            }
+            $restoreMemoryLimit = $memoryLimit;
+        }
+
+        $timeLimit = \ini_get('max_execution_time');
+        if (false === $timeLimit) {
+            throw new \RuntimeException('Cannot read the PHP execution time limit.');
+        }
+        if ($this->finalizationTimeLimit < 1) {
+            throw new \InvalidArgumentException('The finalization time limit must be positive.');
+        }
+        if ((int) $timeLimit > 0 && (int) $timeLimit < $this->finalizationTimeLimit) {
+            if (false === ini_set('max_execution_time', (string) $this->finalizationTimeLimit)) {
+                throw new \RuntimeException('Cannot increase the PHP execution time limit for report finalization.');
+            }
+            $restoreTimeLimit = $timeLimit;
+        }
+    }
+
+    private function memoryLimitInBytes(string $limit): int
+    {
+        if ('-1' === $limit) {
+            return -1;
+        }
+        if (!preg_match('/^(\d+)\s*([KMG]?)$/i', trim($limit), $matches)) {
+            throw new \InvalidArgumentException("Invalid PHP memory limit: {$limit}");
+        }
+        $power = match (strtoupper($matches[2])) {
+            'K' => 1,
+            'M' => 2,
+            'G' => 3,
+            default => 0,
+        };
+
+        return (int) $matches[1] * (1024 ** $power);
+    }
+
     private function buildOutputPath(ReportJobState $state): string
     {
-        $extension = $state->format === 'csv' ? '.csv' : '.xlsx';
+        $extension = '.' . $state->getOutputExtension();
         $dir = sys_get_temp_dir() . '/report_output';
-        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+        if (!is_dir($dir) && !@mkdir($dir, 0o700, true) && !is_dir($dir)) {
             throw new \RuntimeException("Cannot create output directory: {$dir}");
         }
 
         $path = $dir . '/' . $state->jobId . '_' . bin2hex(random_bytes(16)) . $extension;
         $file = @fopen($path, 'x');
-        if ($file === false) {
+        if (false === $file) {
             throw new \RuntimeException("Cannot exclusively create output file: {$path}");
         }
         fclose($file);
