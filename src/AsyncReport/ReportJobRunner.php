@@ -73,6 +73,7 @@ class ReportJobRunner
         } catch (\Throwable $e) {
             $state->status = ReportJobState::STATUS_FAILED;
             $state->errorMessage = $e->getMessage();
+            unset($e);
         } finally {
             $restoreErrors = [];
             if (null !== $memoryLimit) {
